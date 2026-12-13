@@ -15,6 +15,14 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 
 class DebugBundleTelemetryPrivacyTest {
+    @Test
+    fun `private server credentials are masked in log text`() {
+        val safe = DebugBundleRedactor(emptySet()).sanitize("source dbundle_sec_SYNTHETIC_SECRET")
+        assertEquals(JsonPrimitive("source [REDACTED]"), safe)
+        val safeRef = DebugBundleRedactor(emptySet()).sanitize("referenceKey=" + "2".repeat(64))
+        assertEquals(JsonPrimitive("referenceKey=[REDACTED]"), safeRef)
+    }
+
     private val json = Json { explicitNulls = true }
 
     @Test
