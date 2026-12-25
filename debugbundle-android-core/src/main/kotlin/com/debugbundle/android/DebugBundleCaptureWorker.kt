@@ -24,6 +24,7 @@ internal class DebugBundleCaptureWorker(
     private val failure: () -> Unit,
     private val onPrepared: (DebugBundleEnvelope) -> Unit = {},
     private val onDropped: (DebugBundleEnvelope) -> Unit = {},
+    private val onIdle: () -> Unit = {},
 ) {
     internal data class Entry(
         val envelope: DebugBundleEnvelope,
@@ -38,6 +39,7 @@ internal class DebugBundleCaptureWorker(
     private val json = Json { encodeDefaults = true; explicitNulls = true }
     private val lock = ReentrantLock()
     private val pending = ArrayDeque<Entry>()
+    private val tasks = ArrayDeque<() -> Unit>()
     private val pressure = LongArray(4)
     private var ownedCount = 0
     private var ownedBytes = 0L
@@ -71,6 +73,14 @@ internal class DebugBundleCaptureWorker(
         } finally { lock.unlock() }
     }
 
+    fun enqueueTask(task: () -> Unit) {
+        lock.withLock {
+            if (closing || closed) return
+            tasks.addLast(task)
+            requestLocked(false)
+        }
+    }
+
     fun request(flush: Boolean = false) { lock.withLock { if (!closed) requestLocked(flush) } }
 
     fun flushAndWait(timeout: Duration) {
@@ -87,7 +97,12 @@ internal class DebugBundleCaptureWorker(
     fun close(timeout: Duration) {
         lock.withLock { closing = true }
         flushAndWait(timeout)
-        lock.withLock { closed = true; pending.forEach { release(it); onDropped(it.envelope) }; pending.clear() }
+        lock.withLock {
+            closed = true
+            tasks.clear()
+            pending.forEach { release(it); onDropped(it.envelope) }
+            pending.clear()
+        }
     }
 
     fun drainPressure(): Map<String, Long> = lock.withLock {
@@ -116,6 +131,10 @@ internal class DebugBundleCaptureWorker(
         try {
             if (!initialized) { initialize(); initialized = true }
             do {
+                while (true) {
+                    val task = lock.withLock { if (closed || tasks.isEmpty()) null else tasks.removeFirst() } ?: break
+                    runCatching(task).onFailure { failure() }
+                }
                 val forceFlush = lock.withLock { flushRequested.also { flushRequested = false } }
                 beforeDrain()
                 val batch = lock.withLock { ArrayDeque(pending).also { pending.clear() } }
@@ -159,9 +178,10 @@ internal class DebugBundleCaptureWorker(
                     throw error
                 }
                 beforeDrain()
-                if (forceFlush) lock.withLock { if (pending.isNotEmpty()) flushRequested = true }
+                if (forceFlush) lock.withLock { if (pending.isNotEmpty() || tasks.isNotEmpty()) flushRequested = true }
                 if (lock.withLock { !closed } && (forceFlush || shouldFlush())) flush()
-            } while (lock.withLock { !closed && (pending.isNotEmpty() || flushRequested) })
+            } while (lock.withLock { !closed && (pending.isNotEmpty() || tasks.isNotEmpty() || flushRequested) })
+            if (lock.withLock { !closed }) onIdle()
         } catch (_: Throwable) {
             failure()
             retry = true
@@ -170,7 +190,7 @@ internal class DebugBundleCaptureWorker(
             lock.withLock {
                 scheduled = false
                 completion.countDown()
-                if (!closed && (retry || pending.isNotEmpty() || flushRequested)) {
+                if (!closed && (retry || pending.isNotEmpty() || tasks.isNotEmpty() || flushRequested)) {
                     // A single delayed wakeup prevents disk failures from spinning or allocating tasks per event.
                     scheduled = true
                     completion = CountDownLatch(1)

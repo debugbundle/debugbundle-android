@@ -12,9 +12,9 @@ import androidx.work.WorkManager
 import java.util.concurrent.TimeUnit
 
 internal class DebugBundleWorkManagerScheduler(
-    application: Application,
+    private val application: Application,
 ) : DebugBundleBackgroundFlushScheduler {
-    private val workManager = WorkManager.getInstance(application)
+    private val workManager: WorkManager by lazy { WorkManager.getInstance(application) }
 
     override fun ensureScheduled() {
         workManager.enqueueUniquePeriodicWork(

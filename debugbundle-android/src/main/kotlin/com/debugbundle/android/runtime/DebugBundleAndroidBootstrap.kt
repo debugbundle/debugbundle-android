@@ -66,14 +66,19 @@ object DebugBundleAndroidBootstrap {
         )
         client.registerRuntimeCloseable(DebugBundleActivityLifecycleInstaller(androidApplication, client.lifecycle))
         client.registerRuntimeCloseable(DebugBundleProcessLifecycleInstaller(client.lifecycle, scheduler))
+        client.registerRuntimeCloseable(DebugBundleMemoryCallbacksInstaller(androidApplication, client))
 
         if (resolvedConfig.enabled && resolvedConfig.projectToken.isNotBlank()) {
-            val configStore = DebugBundleAndroidConfigStore(androidApplication)
-            configStore.save(resolvedConfig)
-            if (DebugBundleApplicationExitInfoReporter(androidApplication, configStore).capturePendingExitInfo(client)) {
-                scheduler.scheduleImmediate()
+            // Offload SharedPreferences persistence, ApplicationExitInfo trace reads, and WorkManager
+            // registration onto the background capture worker so Application.onCreate() stays off disk I/O.
+            client.runOnCaptureWorker {
+                val configStore = DebugBundleAndroidConfigStore(androidApplication)
+                configStore.save(resolvedConfig)
+                if (DebugBundleApplicationExitInfoReporter(androidApplication, configStore).capturePendingExitInfo(client)) {
+                    scheduler.scheduleImmediate()
+                }
+                scheduler.ensureScheduled()
             }
-            scheduler.ensureScheduled()
         }
 
         return client

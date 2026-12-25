@@ -30,4 +30,5 @@ object DebugBundleBreadcrumbTypes {
     const val APP_LIFECYCLE = "app_lifecycle"
     const val USER_ACTION = "user_action"
     const val NETWORK = "network_request"
+    const val MEMORY_WARNING = "memory_warning"
 }

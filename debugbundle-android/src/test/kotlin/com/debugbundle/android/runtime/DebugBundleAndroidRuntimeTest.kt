@@ -3,11 +3,14 @@ package com.debugbundle.android.runtime
 import android.app.Application
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
+import android.content.ComponentCallbacks2
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.BatteryManager
 import androidx.test.core.app.ApplicationProvider
 import androidx.work.WorkManager
 import androidx.work.testing.WorkManagerTestInitHelper
+import com.debugbundle.android.DebugBundleBreadcrumbTypes
 import com.debugbundle.android.DebugBundleConfig
 import com.debugbundle.android.DebugBundleClient
 import com.debugbundle.android.DebugBundleDeviceContext
@@ -16,9 +19,16 @@ import com.debugbundle.android.DebugBundleRemoteConfigClient
 import com.debugbundle.android.DebugBundleRemoteConfigResult
 import com.debugbundle.android.InMemoryDebugBundleQueueStore
 import com.debugbundle.android.testkit.RecordingTransport
+import java.io.ByteArrayInputStream
 import java.time.Instant
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -28,6 +38,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowActivityManager
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -227,5 +238,130 @@ class DebugBundleAndroidRuntimeTest {
         assertTrue(resolved.offlineQueuePath?.isAbsolute == true)
         assertTrue(resolved.fatalCrashPath?.isAbsolute == true)
         assertTrue(AndroidDebugBundleExitInfoSource(application).load().isEmpty())
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun `Android bootstrap offloads config persistence and ApplicationExitInfo reads off the calling thread`() {
+        val executor = Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "debugbundle-bootstrap-worker").apply { isDaemon = true }
+        }
+        val workerBlocked = CountDownLatch(1)
+        val releaseWorker = CountDownLatch(1)
+        val traceReadThread = AtomicReference<String?>(null)
+        val transport = RecordingTransport()
+        val activityManager = application.getSystemService(Application.ACTIVITY_SERVICE) as ActivityManager
+        val traceBytes = "\"main\" tid=1\n at com.example.App.main(App.kt:12)\n".toByteArray()
+        val exitInfo = ShadowActivityManager.ApplicationExitInfoBuilder.newBuilder()
+            .setProcessName(application.packageName)
+            .setReason(ApplicationExitInfo.REASON_ANR)
+            .setTimestamp(Instant.parse("2026-05-28T10:10:00Z").toEpochMilli())
+            .setDescription("Application did not respond")
+            .setTraceInputStream(
+                object : ByteArrayInputStream(traceBytes) {
+                    override fun read(b: ByteArray, off: Int, len: Int): Int {
+                        traceReadThread.compareAndSet(null, Thread.currentThread().name)
+                        return super.read(b, off, len)
+                    }
+                },
+            )
+            .build()
+        Shadows.shadowOf(activityManager).addApplicationExitInfo(exitInfo)
+        try {
+            // Pause the background worker before bootstrap so any main-thread disk/exit I/O would be immediately visible.
+            executor.execute {
+                workerBlocked.countDown()
+                releaseWorker.await(5, TimeUnit.SECONDS)
+            }
+            assertTrue(workerBlocked.await(2, TimeUnit.SECONDS))
+
+            val client = DebugBundleAndroidBootstrap.createClient(
+                application = application,
+                config = DebugBundleConfig(
+                    projectToken = "token-bg",
+                    service = "checkout",
+                    captureFatalExceptions = false,
+                    flushInterval = 60.seconds,
+                ),
+                transport = transport,
+                remoteConfigClient = DebugBundleRemoteConfigClient { DebugBundleRemoteConfigResult.Failed },
+                queueStore = InMemoryDebugBundleQueueStore(),
+                deviceContextProvider = DebugBundleDeviceContextProvider { DebugBundleDeviceContext(osName = "Android") },
+                runtimeRegistration = null,
+                clock = { Instant.parse("2026-05-28T10:15:30Z") },
+                random = { 0.0 },
+                executor = executor,
+            )
+
+            // Neither config persistence nor ApplicationExitInfo trace reading ran synchronously on the calling thread.
+            assertEquals(null, DebugBundleAndroidConfigStore(application).load())
+            assertEquals(null, traceReadThread.get())
+            assertTrue(transport.events.isEmpty())
+
+            // Releasing the worker runs bootstrap I/O on the background capture worker thread.
+            releaseWorker.countDown()
+            client.flush()
+
+            assertEquals("debugbundle-bootstrap-worker", traceReadThread.get())
+            assertEquals("token-bg", DebugBundleAndroidConfigStore(application).load()?.projectToken)
+            assertEquals(1, transport.events.size)
+            val exitReason = (transport.events.single().context as? JsonObject)?.get("exit_reason") as? JsonPrimitive
+            assertEquals("anr", exitReason?.content)
+            client.close()
+        } finally {
+            releaseWorker.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    @Suppress("DEPRECATION")
+    fun `Android bootstrap records memory warning breadcrumbs on trim memory and cleans up on close`() {
+        val executor = Executors.newSingleThreadScheduledExecutor()
+        val transport = RecordingTransport()
+        try {
+            val client = DebugBundleAndroidBootstrap.createClient(
+                application = application,
+                config = DebugBundleConfig(
+                    projectToken = "token-mem",
+                    service = "checkout",
+                    captureFatalExceptions = false,
+                    flushInterval = 60.seconds,
+                ),
+                transport = transport,
+                remoteConfigClient = DebugBundleRemoteConfigClient { DebugBundleRemoteConfigResult.Failed },
+                queueStore = InMemoryDebugBundleQueueStore(),
+                deviceContextProvider = DebugBundleDeviceContextProvider { DebugBundleDeviceContext(osName = "Android") },
+                runtimeRegistration = null,
+                clock = { Instant.parse("2026-05-28T10:15:30Z") },
+                random = { 0.0 },
+                executor = executor,
+            )
+
+            application.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+            application.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW)
+            application.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+            application.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+            application.onLowMemory()
+            application.onConfigurationChanged(Configuration())
+
+            client.captureException(IllegalStateException("memory pressure"))
+            client.flush()
+
+            val breadcrumbs = (transport.events.single().payload["breadcrumbs"] as JsonArray)
+                .map { it as JsonObject }
+                .filter { (it["breadcrumb_type"] as JsonPrimitive).content == DebugBundleBreadcrumbTypes.MEMORY_WARNING }
+            assertEquals(4, breadcrumbs.size)
+            assertEquals(
+                listOf("running_low", "running_critical", "complete", "low_memory"),
+                breadcrumbs.map { ((it["data"] as JsonObject)["level"] as JsonPrimitive).content },
+            )
+
+            // Closing unregisters ComponentCallbacks2 cleanly.
+            client.close()
+            application.onTrimMemory(ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL)
+        } finally {
+            executor.shutdownNow()
+        }
     }
 }

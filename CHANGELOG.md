@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-25
+
+- Expand telemetry privacy redaction to cover acronym keys, database/broker connection strings, provider tokens, Slack/Discord webhook URLs, PEM private keys, SSNs, and percent-encoded / `+` query parameters aligned with the shared privacy conformance corpus.
+- Replace continuous periodic flush polling with on-demand delayed flush scheduling, capture `memory_warning` breadcrumbs via `ComponentCallbacks2`, and offload bootstrap `SharedPreferences`, `ApplicationExitInfo`, and `WorkManager` setup onto the background capture worker.
+
 ## [3.2.1] - 2026-12-13
 
 - Redact security source secrets and reference keys in telemetry.

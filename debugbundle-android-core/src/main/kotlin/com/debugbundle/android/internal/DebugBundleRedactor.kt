@@ -1,5 +1,6 @@
 package com.debugbundle.android.internal
 
+import java.nio.charset.StandardCharsets
 import java.util.IdentityHashMap
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -11,7 +12,7 @@ internal class DebugBundleRedactor(
     redactFields: Set<String>,
     redactExactFields: Set<String> = emptySet(),
     private val maxDepth: Int = 6,
-    private val maxStringLength: Int = 2048,
+    private val maxStringLength: Int = 16 * 1024,
     private val maxCollectionEntries: Int = 50,
 ) {
     private val sensitiveSegments = redactFields.map(::normalizeKey).toSet()
@@ -40,7 +41,7 @@ internal class DebugBundleRedactor(
         }
         if (value is JsonElement) return value
         if (value is String) {
-            return JsonPrimitive(if (value.length > maxStringLength || value.toByteArray().size > maxStringLength) "[REDACTED]" else value)
+            return JsonPrimitive(if (value.length > maxStringLength || value.toByteArray(StandardCharsets.UTF_8).size > maxStringLength) "[REDACTED]" else value)
         }
         if (value is Number) {
             return if (DebugBundleNativeValues.number(value)) JsonPrimitive(value) else JsonPrimitive("[Unsupported value]")
@@ -102,11 +103,19 @@ internal class DebugBundleRedactor(
             return true
         }
         val normalizedSegments = splitIntoSegments(key).map(::normalizeKey)
-        return normalizedSegments.any(sensitiveSegments::contains)
+        for (start in normalizedSegments.indices) {
+            val joined = StringBuilder()
+            for (end in start until normalizedSegments.size) {
+                joined.append(normalizedSegments[end])
+                if (joined.toString() in sensitiveSegments) return true
+            }
+        }
+        return false
     }
 
     private fun splitIntoSegments(key: String): List<String> {
         return key
+            .replace(ACRONYM_BOUNDARY, "$1_$2")
             .replace(CAMEL_BOUNDARY, "$1_$2")
             .split(KEY_SEPARATOR)
             .filter { it.isNotBlank() }
@@ -118,6 +127,7 @@ internal class DebugBundleRedactor(
 
     private companion object {
         // Fixed immutable patterns are shared; caller-owned field sets remain per client.
+        val ACRONYM_BOUNDARY = Regex("([A-Z]+)([A-Z][a-z])")
         val CAMEL_BOUNDARY = Regex("([a-z0-9])([A-Z])")
         val KEY_SEPARATOR = Regex("[^A-Za-z0-9]+")
         val NON_CANONICAL = Regex("[^a-z0-9]")

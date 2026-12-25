@@ -1,8 +1,7 @@
 package com.debugbundle.android.internal
 
+import java.io.ByteArrayOutputStream
 import java.net.URI
-import java.net.URLDecoder
-import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -24,18 +23,15 @@ internal class TelemetryPrivacy(
             exactRaw.all { it.isNotBlank() && it.length <= MAX_CUSTOM_KEY_LENGTH }
     private val exact = if (validConfig) exactRaw.map { it.trim() } else emptyList()
     private val exactKeySet = if (validConfig) exact.map(::asciiLowercase).toSet() else emptySet()
+    private val broadLowerKeys = if (validConfig) (BASE_FIELDS + additionalFields).map { asciiLowercase(it.trim()) }.toSet() else emptySet()
     private val keys = if (validConfig) (BASE_FIELDS + additionalFields).map(::canonical).toSet() else emptySet()
-    private val assignment by lazy {
-        val fields = (BASE_FIELDS + additional).joinToString("|") { Regex.escape(it) }
-        Regex("\\b($fields)\\b([\"']?\\s*[:=]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s&,;]+)", RegexOption.IGNORE_CASE)
-    }
     private val exactAssignment: Regex? by lazy {
         if (!validConfig || exact.isEmpty()) {
             null
         } else {
             val fields = exact.sortedByDescending { it.length }.joinToString("|") { Regex.escape(it) }
             // Non-identifier boundaries keep `tag=secret` redacted while preserving `tag_name=script` and `x-tag-name=script`.
-            Regex("(?<![A-Za-z0-9_-])($fields)(?![A-Za-z0-9_-])([\"']?\\s*[:=]\\s*)(?:\"[^\"]*\"|'[^']*'|[^\\s&,;]+)", RegexOption.IGNORE_CASE)
+            Regex("(?<![A-Za-z0-9_.-])($fields)(?![A-Za-z0-9_.-])([\"']?\\s*[:=]\\s*)(\"(?:\\\\.|[^\"])*\"|'(?:\\\\.|[^'])*'|[^\\s&,;]+)", RegexOption.IGNORE_CASE)
         }
     }
     private val json = Json { explicitNulls = true }
@@ -115,8 +111,14 @@ internal class TelemetryPrivacy(
     }
 
     private fun sensitiveKey(key: String): Boolean {
-        val parts = key.replace(CAMEL_BOUNDARY, "$1_$2")
-            .lowercase().split(KEY_SEPARATOR)
+        val trimmed = key.trim()
+        if (asciiLowercase(trimmed) in broadLowerKeys) return true
+        val parts = trimmed
+            .replace(ACRONYM_BOUNDARY, "$1_$2")
+            .replace(CAMEL_BOUNDARY, "$1_$2")
+            .let(::asciiLowercase)
+            .split(KEY_SEPARATOR)
+            .filter { it.isNotEmpty() }
         for (start in parts.indices) {
             val joined = StringBuilder()
             for (end in start until parts.size) {
@@ -132,44 +134,93 @@ internal class TelemetryPrivacy(
 
     private fun scrubText(text: String, scanUrls: Boolean = true): String {
         if (PEM_START.containsMatchIn(text) && !PEM.containsMatchIn(text)) return REDACTED
-        var output = if (ENCODED_LABEL.containsMatchIn(text)) {
-            runCatching { URLDecoder.decode(text, StandardCharsets.UTF_8.name()) }.getOrElse { return REDACTED }
-        } else text
+        // Targeted decoding of percent-encoded sensitive assignments preserves literal `+` and benign `%` elsewhere.
+        var output = PERCENT_ENCODED_ASSIGNMENT.replace(text) { match ->
+            val lhs = match.groupValues[1]
+            if (!sensitiveKey(lhs) && !exactSensitiveKey(lhs)) return@replace match.value
+            val sep = if (match.groupValues[2].equals("a", ignoreCase = true)) ":" else "="
+            "$lhs$sep$REDACTED"
+        }
+        // Scrub URLs and database/broker connection strings before generic assignments so
+        // `scheme://token:secret@host` retains host/port context and encodes `[REDACTED]`.
+        if (scanUrls) {
+            output = URL.replace(output) { match ->
+                val raw = trimTrailingUrlDelimiters(match.value)
+                scrubUrl(raw) + match.value.substring(raw.length)
+            }
+        }
         output = PEM.replace(output, REDACTED)
         output = HEADER.replace(output) { "${it.groupValues[1]}: $REDACTED" }
         output = BEARER.replace(output) { "${it.groupValues[1]} $REDACTED" }
         output = TOKEN.replace(output, REDACTED)
-        output = assignment.replace(output) { "${it.groupValues[1]}${it.groupValues[2]}$REDACTED" }
+        for (pattern in HIGH_CONFIDENCE_TOKENS) {
+            output = pattern.replace(output, REDACTED)
+        }
+        output = SSN.replace(output, REDACTED)
+        output = GENERIC_ASSIGNMENT.replace(output) { match ->
+            val rawVal = match.groupValues[3]
+            if (isAlreadyRedactedValue(rawVal)) return@replace match.value
+            val lhs = match.groupValues[1]
+            if (sensitiveKey(lhs) || exactSensitiveKey(lhs)) {
+                "${lhs}${match.groupValues[2]}$REDACTED"
+            } else {
+                match.value
+            }
+        }
         exactAssignment?.let { pattern ->
-            output = pattern.replace(output) { "${it.groupValues[1]}${it.groupValues[2]}$REDACTED" }
+            output = pattern.replace(output) { match ->
+                if (isAlreadyRedactedValue(match.groupValues[3])) match.value
+                else "${match.groupValues[1]}${match.groupValues[2]}$REDACTED"
+            }
         }
-        output = CARD.replace(output) { if (validCard(it.value)) REDACTED else it.value }
-        if (!scanUrls) return output
-        return URL.replace(output) { match ->
-            val raw = match.value.trimEnd(')', '.', ',', ';')
-            scrubUrl(raw) + match.value.substring(raw.length)
-        }
+        return CARD.replace(output) { if (validCard(it.value)) REDACTED else it.value }
     }
 
     private fun scrubUrl(raw: String): String = try {
-        val uri = URI(raw)
-        if (uri.host == null) {
+        val uri = URI(encodeBracketsOutsideAuthority(raw))
+        val host = uri.host
+        if (host.isNullOrEmpty()) {
             REDACTED
         } else {
+            val lowerScheme = asciiLowercase(uri.scheme)
+            val lowerHost = asciiLowercase(host)
+            var path = uri.rawPath.orEmpty()
+            if (path.isEmpty() && lowerScheme in SPECIAL_SLASH_SCHEMES) {
+                path = "/"
+            }
+            if (lowerHost == "hooks.slack.com" && SLACK_WEBHOOK_PATH.containsMatchIn(path)) {
+                path = "/services/%5BREDACTED%5D"
+            } else if (
+                (lowerHost == "discord.com" || lowerHost == "discordapp.com" || lowerHost.endsWith(".discord.com")) &&
+                DISCORD_WEBHOOK_PATH.containsMatchIn(path)
+            ) {
+                path = DISCORD_WEBHOOK_PATH.replace(path) { "${it.groupValues[1]}%5BREDACTED%5D" }
+            }
             val prefix = buildString {
                 append(uri.scheme).append("://")
                 if (uri.rawUserInfo != null) append("REDACTED@")
-                append(uri.host)
+                append(host)
                 if (uri.port != -1) append(':').append(uri.port)
-                append(uri.rawPath.ifEmpty { "/" })
+                append(path)
             }
-            val query = uri.rawQuery?.split('&')?.mapNotNull { pair ->
+            val query = uri.rawQuery?.takeIf { it.isNotEmpty() }?.split('&')?.mapNotNull { pair ->
                 val parts = pair.split('=', limit = 2)
-                val key = URLDecoder.decode(parts[0], StandardCharsets.UTF_8.name())
-                val value = if (parts.size == 2) URLDecoder.decode(parts[1], StandardCharsets.UTF_8.name()) else ""
+                val key = percentDecode(parts[0]) ?: return@mapNotNull null
                 if (key.length > 128 || scrubText(key, false) != key) return@mapNotNull null
-                "${URLEncoder.encode(key, StandardCharsets.UTF_8.name())}=${URLEncoder.encode(if (sensitiveKey(key) || exactSensitiveKey(key) || scrubText(value, false) != value) REDACTED else value, StandardCharsets.UTF_8.name())}"
-            }?.joinToString("&")
+                val rawValue = if (parts.size == 2) parts[1] else ""
+                val decodedValue = percentDecode(rawValue)
+                val sensitive = sensitiveKey(key) ||
+                    exactSensitiveKey(key) ||
+                    decodedValue == null ||
+                    scrubText(decodedValue, false) != decodedValue ||
+                    ('+' in decodedValue && scrubText(decodedValue.replace('+', ' '), false) != decodedValue.replace('+', ' '))
+                val encodedKey = percentEncodeQueryComponent(key)
+                if (parts.size == 1 && !sensitive) {
+                    encodedKey
+                } else {
+                    "$encodedKey=${percentEncodeQueryComponent(if (sensitive) REDACTED else decodedValue!!)}"
+                }
+            }?.takeIf { it.isNotEmpty() }?.joinToString("&")
             prefix + (if (query == null) "" else "?$query")
         }
     } catch (_: Exception) {
@@ -191,13 +242,16 @@ internal class TelemetryPrivacy(
         return sum % 10 == 0
     }
 
-    private fun canonical(value: String): String = value.lowercase().replace(NON_CANONICAL, "")
+    private fun canonical(value: String): String = asciiLowercase(value).replace(NON_CANONICAL, "")
 
     internal companion object {
         const val REDACTED = "[REDACTED]"
         const val MAX_BYTES = 256 * 1024
         const val MAX_CUSTOM_KEYS = 128
         const val MAX_CUSTOM_KEY_LENGTH = 64
+
+        private val SPECIAL_SLASH_SCHEMES = setOf("http", "https", "ws", "wss", "ftp")
+        private const val HEX_DIGITS = "0123456789ABCDEF"
 
         fun asciiLowercase(value: String): String {
             var builder: StringBuilder? = null
@@ -214,18 +268,137 @@ internal class TelemetryPrivacy(
             }
             return builder?.toString() ?: value
         }
+
+        private fun isAlreadyRedactedValue(rawVal: String): Boolean =
+            rawVal == REDACTED || rawVal == "\"$REDACTED\"" || rawVal == "'$REDACTED'" || rawVal == "%5BREDACTED%5D"
+
+        private fun trimTrailingUrlDelimiters(candidate: String): String {
+            var end = candidate.length
+            while (end > 0) {
+                val ch = candidate[end - 1]
+                if (ch == ')' || ch == '.' || ch == ',' || ch == ';') {
+                    end--
+                } else if (ch == ']') {
+                    var open = 0
+                    var close = 0
+                    for (i in 0 until end) {
+                        when (candidate[i]) {
+                            '[' -> open++
+                            ']' -> close++
+                        }
+                    }
+                    if (close > open) end-- else break
+                } else {
+                    break
+                }
+            }
+            return candidate.substring(0, end)
+        }
+
+        private fun encodeBracketsOutsideAuthority(raw: String): String {
+            val schemeEnd = raw.indexOf("://")
+            if (schemeEnd < 0) return raw
+            val authStart = schemeEnd + 3
+            val authEnd = raw.indexOfAny(charArrayOf('/', '?', '#'), authStart).let { if (it < 0) raw.length else it }
+            if (authEnd >= raw.length) return raw
+            val tail = raw.substring(authEnd)
+            if ('[' !in tail && ']' !in tail) return raw
+            return raw.substring(0, authEnd) + tail.replace("[", "%5B").replace("]", "%5D")
+        }
+
+        internal fun percentDecode(input: String): String? {
+            if ('%' !in input) return input
+            val out = ByteArrayOutputStream(input.length)
+            var index = 0
+            while (index < input.length) {
+                val ch = input[index]
+                if (ch == '%') {
+                    if (index + 2 >= input.length) return null
+                    val hi = hexDigit(input[index + 1])
+                    val lo = hexDigit(input[index + 2])
+                    if (hi < 0 || lo < 0) return null
+                    out.write((hi shl 4) or lo)
+                    index += 3
+                } else if (ch.code < 0x80) {
+                    out.write(ch.code)
+                    index++
+                } else {
+                    val end = if (Character.isHighSurrogate(ch) && index + 1 < input.length) index + 2 else index + 1
+                    val bytes = input.substring(index, end).toByteArray(StandardCharsets.UTF_8)
+                    out.write(bytes)
+                    index = end
+                }
+            }
+            return out.toString(StandardCharsets.UTF_8.name())
+        }
+
+        private fun hexDigit(ch: Char): Int = when (ch) {
+            in '0'..'9' -> ch - '0'
+            in 'a'..'f' -> ch - 'a' + 10
+            in 'A'..'F' -> ch - 'A' + 10
+            else -> -1
+        }
+
+        private fun percentEncodeQueryComponent(input: String): String {
+            val bytes = input.toByteArray(StandardCharsets.UTF_8)
+            val sb = StringBuilder(bytes.size)
+            for (b in bytes) {
+                val value = b.toInt() and 0xFF
+                val isUnreserved = (value in 'a'.code..'z'.code) ||
+                    (value in 'A'.code..'Z'.code) ||
+                    (value in '0'.code..'9'.code) ||
+                    value == '-'.code || value == '_'.code || value == '.'.code || value == '~'.code
+                if (isUnreserved) {
+                    sb.append(value.toChar())
+                } else {
+                    sb.append('%').append(HEX_DIGITS[value ushr 4]).append(HEX_DIGITS[value and 0x0F])
+                }
+            }
+            return sb.toString()
+        }
+
+        val ACRONYM_BOUNDARY = Regex("([A-Z]+)([A-Z][a-z])")
         val CAMEL_BOUNDARY = Regex("([a-z0-9])([A-Z])")
         val KEY_SEPARATOR = Regex("[^a-z0-9]+")
         val NON_CANONICAL = Regex("[^a-z0-9]")
-        val BASE_FIELDS = listOf("password", "secret", "token", "api_key", "apikey", "access_token", "refresh_token", "private_key", "reference_key", "accessToken", "refreshToken", "privateKey", "referenceKey", "clientSecret", "passwd", "card_number", "credit_card", "cvv", "cvc", "pin", "expiry", "phone", "bearer", "session_id", "otp", "verification_code", "authorization", "cookie", "ssn", "client_secret", "x_api_key", "set_cookie", "proxy_authorization")
+        val BASE_FIELDS = listOf(
+            "password", "secret", "token", "api_key", "apikey", "access_token", "refresh_token",
+            "private_key", "reference_key", "authorization", "bearer", "cookie", "session_id",
+            "passwd", "passphrase", "pwd", "credential", "credentials", "basic_auth", "jwt",
+            "csrf", "xsrf", "signing_key", "encryption_key", "master_key", "ssh_key", "pem",
+            "keystore", "keychain", "recovery_code", "backup_code", "ssn", "credit_card",
+            "card_number", "cvv", "cvc", "pin", "expiry", "phone", "telephone", "otp",
+            "verification_code", "iban", "routing_number", "account_number", "bank_account",
+            "passport", "drivers_license", "connection_string", "database_url", "dsn",
+            "redis_url", "mongo_uri",
+            "client_secret", "x_api_key", "set_cookie", "proxy_authorization",
+            "accessToken", "refreshToken", "privateKey", "referenceKey", "clientSecret",
+        )
         val HEADER = Regex("\\b(Authorization|Proxy-Authorization|Cookie|Set-Cookie)\\s*:\\s*[^\\r\\n]*", RegexOption.IGNORE_CASE)
-        val BEARER = Regex("\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/-]{6,}", RegexOption.IGNORE_CASE)
-        val TOKEN = Regex("\\bdbundle_(?:proj|mem|sec|probe|agent|invite|org_invite|org_transfer)_[A-Za-z0-9_-]+\\b")
-        val PEM = Regex("-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\\s\\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----", RegexOption.IGNORE_CASE)
-        val PEM_START = Regex("-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----", RegexOption.IGNORE_CASE)
-        val URL = Regex("\\bhttps?://[^\\s<>\"']+", RegexOption.IGNORE_CASE)
+        val BEARER = Regex("\\b(Bearer|Basic)\\s+[A-Za-z0-9._~+/-]{4,}={0,2}(?![A-Za-z0-9._~+/=-])", RegexOption.IGNORE_CASE)
+        val TOKEN = Regex("\\bdbundle_(?:proj|mem|sec|probe|agent|invite|org_invite|org_transfer|whsec|asec)_[A-Za-z0-9_-]+\\b")
+        val HIGH_CONFIDENCE_TOKENS = listOf(
+            Regex("\\beyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\b"),
+            Regex("\\b(?:AKIA|ASIA)[0-9A-Z]{16}\\b"),
+            Regex("\\b(?:(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{16,}|whsec_[0-9A-Za-z]{16,})\\b"),
+            Regex("\\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})\\b"),
+            Regex("\\bsk-(?:proj-|ant-)[A-Za-z0-9_-]{20,}\\b"),
+            Regex("\\bAIza[0-9A-Za-z_-]{35}\\b"),
+            Regex("\\bxox[bpears]-[0-9A-Za-z-]{10,}\\b"),
+            Regex("\\bSG\\.[A-Za-z0-9_-]{22}\\.[A-Za-z0-9_-]{43}\\b"),
+            Regex("\\bsbp_[a-f0-9]{40}\\b"),
+            Regex("\\bre_[A-Za-z0-9_]{20,}\\b"),
+            Regex("\\b(?:npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{20,})\\b"),
+        )
+        val SSN = Regex("(?<![A-Za-z0-9_-])(?!000|666|9\\d{2})\\d{3}-(?!00)\\d{2}-(?!0000)\\d{4}(?![A-Za-z0-9_-])")
+        val PEM = Regex("-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----[\\s\\S]*?-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----", RegexOption.IGNORE_CASE)
+        val PEM_START = Regex("-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----", RegexOption.IGNORE_CASE)
+        val URL = Regex("\\b(?:https?|postgres(?:ql)?|mysql|mariadb|mongodb(?:\\+srv)?|rediss?|amqps?|s?ftp|wss?)://[^\\s<>\"']+", RegexOption.IGNORE_CASE)
+        val SLACK_WEBHOOK_PATH = Regex("^/services/[^/]+", RegexOption.IGNORE_CASE)
+        val DISCORD_WEBHOOK_PATH = Regex("^(/api(?:/v\\d+)?/webhooks/\\d+/)[^/]+", RegexOption.IGNORE_CASE)
         val CARD = Regex("(?<![A-Za-z0-9_-])(?:[0-9][ -]?){12,18}[0-9](?![A-Za-z0-9_-])")
-        val ENCODED_LABEL = Regex("(?:password|token|secret|authorization|cookie)%3[ad]", RegexOption.IGNORE_CASE)
-        val MALFORMED_LABEL = Regex("(?:password|token|secret|authorization|cookie)[\"']?\\s*[:=]", RegexOption.IGNORE_CASE)
+        val PERCENT_ENCODED_ASSIGNMENT = Regex("(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{1,128})%3([adAD])((?:%[0-9A-Fa-f]{2}|[^\\s&,;])+)")
+        val GENERIC_ASSIGNMENT = Regex("(?<![A-Za-z0-9_.-])([A-Za-z0-9_.-]{1,128})([\"']?\\s*[:=]\\s*)(\"(?:\\\\.|[^\"])*\"|'(?:\\\\.|[^'])*'|[^\\s&,;]+)")
+        val MALFORMED_LABEL = Regex("(?:password|token|secret|authorization|cookie|api_key|apikey)[\"']?\\s*[:=]", RegexOption.IGNORE_CASE)
     }
 }

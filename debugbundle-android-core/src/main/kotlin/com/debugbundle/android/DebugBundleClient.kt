@@ -10,6 +10,7 @@ import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -68,6 +69,8 @@ class DebugBundleClient internal constructor(
         },
     )
     private val registeredCloseables = mutableListOf<AutoCloseable>()
+    private var scheduledFlushFuture: ScheduledFuture<*>? = null
+    private var closed = false
     private val delivery = DebugBundleDelivery(
         config, transport, queueStore, clock, ::protectEnvelope, ::buildDeviceContext,
         statusRef, lastEventAtRef, ::applyPiggybackProbeDirectives, breadcrumbBuffer::clear,
@@ -127,10 +130,14 @@ class DebugBundleClient internal constructor(
             persisted.mapTo(hashSetOf()) { it.envelope.eventId }
         },
         shouldFlush = delivery::hasEnoughEvents,
-        flush = { delivery.flushSafely(config.requestTimeout) },
+        flush = {
+            cancelScheduledFlush()
+            delivery.flushSafely(config.requestTimeout)
+        },
         failure = { statusRef.set(DebugBundleStatus.Degraded) },
         onPrepared = { evidence.prepared(it); if (it.eventType in EXTERNAL_SESSION_EVENT_TYPES) sessionEventCount += 1 },
         onDropped = { if (it.eventType == "diagnostic_context") evidence.budget.release(it.eventId) },
+        onIdle = { if (delivery.hasPendingEvents()) scheduleDelayedFlush() else cancelScheduledFlush() },
     )
 
     val status: DebugBundleStatus
@@ -149,13 +156,32 @@ class DebugBundleClient internal constructor(
         if (captureConfigured) {
             captureWorker.request()
             remoteConfig.request()
-            val periodMillis = config.flushInterval.inWholeMilliseconds.coerceAtLeast(500)
-            executor.scheduleAtFixedRate(
-                { captureWorker.request(flush = true) },
-                periodMillis,
-                periodMillis,
-                TimeUnit.MILLISECONDS,
-            )
+        }
+    }
+
+    private fun scheduleDelayedFlush() {
+        synchronized(lock) {
+            if (closed || !captureConfigured) return
+            val existing = scheduledFlushFuture
+            if (existing != null && !existing.isDone && !existing.isCancelled) return
+            val delayMillis = config.flushInterval.inWholeMilliseconds.coerceAtLeast(500)
+            scheduledFlushFuture = runCatching {
+                executor.schedule(
+                    {
+                        synchronized(lock) { scheduledFlushFuture = null }
+                        captureWorker.request(flush = true)
+                    },
+                    delayMillis,
+                    TimeUnit.MILLISECONDS,
+                )
+            }.getOrNull()
+        }
+    }
+
+    private fun cancelScheduledFlush() {
+        synchronized(lock) {
+            scheduledFlushFuture?.cancel(false)
+            scheduledFlushFuture = null
         }
     }
 
@@ -389,7 +415,10 @@ class DebugBundleClient internal constructor(
     }
 
     fun flush(timeout: Duration = config.requestTimeout) {
-        if (captureConfigured) captureWorker.flushAndWait(timeout)
+        if (captureConfigured) {
+            cancelScheduledFlush()
+            captureWorker.flushAndWait(timeout)
+        }
     }
 
     fun refreshRemoteConfig(force: Boolean = true) {
@@ -406,8 +435,16 @@ class DebugBundleClient internal constructor(
         }
     }
 
+    @JvmSynthetic
+    fun runOnCaptureWorker(task: () -> Unit) {
+        if (captureConfigured) captureWorker.enqueueTask(task)
+    }
+
     override fun close() {
+        synchronized(lock) { closed = true }
+        cancelScheduledFlush()
         safely { if (captureConfigured) captureWorker.close(config.requestTimeout) }
+        cancelScheduledFlush()
         safely {
             synchronized(lock) {
                 registeredCloseables.toList()

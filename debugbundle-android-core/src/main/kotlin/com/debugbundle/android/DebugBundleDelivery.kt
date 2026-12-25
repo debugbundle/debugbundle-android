@@ -38,6 +38,7 @@ internal class DebugBundleDelivery(
     private var consecutiveFailures = 0
     private val legacyOriginalIds = hashSetOf<String>()
     fun hasEnoughEvents(): Boolean = buffer.size >= config.batchSize
+    fun hasPendingEvents(): Boolean = buffer.isNotEmpty()
     /** Worker-owned hydration and publication; no application capture lock surrounds disk work. */
     fun syncBufferFromQueue(nowMillis: Long) {
         val pending = queueStore.snapshot(nowMillis, debugBundleQueueLimits(config))
