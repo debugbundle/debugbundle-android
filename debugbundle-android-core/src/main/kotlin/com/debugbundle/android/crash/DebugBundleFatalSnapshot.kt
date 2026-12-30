@@ -10,9 +10,17 @@ internal object DebugBundleFatalSnapshot {
         IllegalStateException::class.java, IllegalArgumentException::class.java, NullPointerException::class.java,
         UnsupportedOperationException::class.java, AssertionError::class.java, SecurityException::class.java,
         NumberFormatException::class.java, IndexOutOfBoundsException::class.java, ArithmeticException::class.java,
-        ClassCastException::class.java, ArrayIndexOutOfBoundsException::class.java, InterruptedException::class.java,
+        ClassCastException::class.java, ArrayIndexOutOfBoundsException::class.java, StringIndexOutOfBoundsException::class.java,
+        NegativeArraySizeException::class.java, InterruptedException::class.java,
+        NoSuchElementException::class.java, ConcurrentModificationException::class.java,
+        OutOfMemoryError::class.java, StackOverflowError::class.java, NoClassDefFoundError::class.java,
+        UnsatisfiedLinkError::class.java, IllegalAccessError::class.java, NoSuchMethodError::class.java,
+        NoSuchFieldError::class.java, LinkageError::class.java,
+        UninitializedPropertyAccessException::class.java, NoWhenBranchMatchedException::class.java,
         java.io.IOException::class.java, java.io.FileNotFoundException::class.java, java.io.EOFException::class.java,
-        java.net.SocketTimeoutException::class.java, java.net.ConnectException::class.java)
+        java.net.SocketTimeoutException::class.java, java.net.ConnectException::class.java,
+        java.net.UnknownHostException::class.java,
+        javax.net.ssl.SSLException::class.java, javax.net.ssl.SSLHandshakeException::class.java)
     fun capture(thread: Thread, error: Throwable, clock: () -> Instant, redactor: DebugBundleRedactor): DebugBundleFatalCrashRecord {
         val supported = error.javaClass in native
         val rawMessage = if (supported) runCatching { error.message.orEmpty().take(512) }.getOrDefault("Unavailable")

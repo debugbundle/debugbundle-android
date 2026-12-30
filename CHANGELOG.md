@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [3.3.1] - 2026-12-30
+
+- Expand exact-class built-in JVM/Kotlin fatal crash allowlist in `DebugBundleFatalSnapshot` (including `OutOfMemoryError`, `StackOverflowError`, `UninitializedPropertyAccessException`, `NoSuchElementException`, `ConcurrentModificationException`, `NoClassDefFoundError`, `UnsatisfiedLinkError`, `LinkageError`, `UnknownHostException`, and `SSLException`) while keeping custom `Throwable` accessors untouched.
+
 ## [3.3.0] - 2026-12-25
 
 - Expand telemetry privacy redaction to cover acronym keys, database/broker connection strings, provider tokens, Slack/Discord webhook URLs, PEM private keys, SSNs, and percent-encoded / `+` query parameters aligned with the shared privacy conformance corpus.

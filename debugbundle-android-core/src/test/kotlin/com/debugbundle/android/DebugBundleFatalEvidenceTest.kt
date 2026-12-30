@@ -65,4 +65,26 @@ class DebugBundleFatalEvidenceTest {
         Files.writeString(path, Json.encodeToString(record))
         assertNull(FileDebugBundleFatalCrashStore(path).load())
     }
+    @Test
+    fun `standard jvm and kotlin fatal crash types preserve message and stack frames`() {
+        val errors = listOf(
+            OutOfMemoryError("heap exhausted"),
+            StackOverflowError("recursion overflow"),
+            UninitializedPropertyAccessException("lateinit property session has not been initialized"),
+            NoSuchElementException("missing item"),
+            ConcurrentModificationException("concurrent list write"),
+        )
+        for (error in errors) {
+            error.stackTrace = arrayOf(StackTraceElement("example.Checkout", "submit", "Checkout.kt", 19))
+            val store = Store()
+            val handler = DebugBundleUncaughtExceptionHandler(store, Thread.UncaughtExceptionHandler { _, _ -> }, { Instant.parse("2026-10-28T00:00:00Z") })
+            handler.uncaughtException(Thread.currentThread(), error)
+            assertNotNull(store.record)
+            val saved = store.record!!
+            assertEquals(error.javaClass.name, saved.errorType)
+            assertEquals(error.message, saved.errorMessage)
+            assertEquals("native_fatal", saved.traceOrigin)
+            assertTrue(saved.stackTrace.any { it.contains("example.Checkout.submit") })
+        }
+    }
 }
